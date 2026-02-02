@@ -1,0 +1,14 @@
+# Entorno / basura de Python (NO subir)
+venv/
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+
+# Datasets grandes (NO subir)
+data/customers.csv
+data/articles.csv
+data/transactions_train.csv
+
+# Samples (SÍ subir)
+!data/transactions_sample.csv
+!data/articles_sample.csv
