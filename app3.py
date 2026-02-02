@@ -1,304 +1,329 @@
 import os
-import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.express as px
 
-# =========================
-# Configuración de página
-# =========================
+# -----------------------------
+# Config general
+# -----------------------------
 st.set_page_config(
-    page_title="Retail Analytics – H&M",
-    page_icon="📊",
+    page_title="Retail H&M | Dashboard (Sample)",
+    page_icon="🛍️",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
-
-# Plotly: estilo consistente tipo plotly.com (dark)
-px.defaults.template = "plotly_dark"
 
 DATA_DIR = "data"
-TX_FULL = os.path.join(DATA_DIR, "transactions_train.csv")
+
+# Archivos (en Render solo existe transactions_sample.csv según tu repo)
 TX_SAMPLE = os.path.join(DATA_DIR, "transactions_sample.csv")
-ART_FP = os.path.join(DATA_DIR, "articles.csv")
-CUST_FP = os.path.join(DATA_DIR, "customers.csv")
 
-# =========================
-# Selección inteligente del archivo de transacciones
-# =========================
-def pick_transactions_file():
-    if os.path.exists(TX_FULL):
-        return TX_FULL
-    if os.path.exists(TX_SAMPLE):
-        return TX_SAMPLE
-    st.error("No se encontró transactions_train.csv ni transactions_sample.csv dentro de /data.")
-    st.info("Solución: genera el sample con: python scripts/make_sample.py")
-    st.stop()
+# Opcionales (si en el futuro subes samples, la app los usa automáticamente)
+ART_SAMPLE = os.path.join(DATA_DIR, "articles_sample.csv")
+CUST_SAMPLE = os.path.join(DATA_DIR, "customers_sample.csv")
 
-TX_FP = pick_transactions_file()
 
-# =========================
-# Header visual
-# =========================
-st.markdown("""
-<style>
-.hero {
-  padding: 1.6rem 1.4rem;
-  border-radius: 16px;
-  background: linear-gradient(120deg, #111111, #D50032);
-  color: white;
-  margin-bottom: 1rem;
-}
-.hero h1 { margin: 0; font-size: 2.2rem; line-height: 1.15; }
-.hero p  { margin: .45rem 0 0; opacity: .92; font-size: 1.05rem; }
-.small { opacity:.75; font-size:.9rem; }
-</style>
+def _file_exists(fp: str) -> bool:
+    return os.path.exists(fp) and os.path.isfile(fp)
 
-<div class="hero">
-  <h1>Analítica de Transacciones Retail</h1>
-  <p>Insights omnicanal • Tienda física vs Online • Dataset H&M</p>
-</div>
-""", unsafe_allow_html=True)
 
-# =========================
+# -----------------------------
 # Carga de datos
-# =========================
+# -----------------------------
 @st.cache_data(show_spinner=True)
-def load_small_tables():
-    articles = pd.read_csv(ART_FP)
-    customers = pd.read_csv(CUST_FP)
-    return articles, customers
-
-@st.cache_data(show_spinner=True)
-def load_transactions(sample_n: int = 250_000):
-    """
-    Carga optimizada:
-    - usecols: menos columnas = menos RAM
-    - dtype: reduce memoria
-    - parse_dates: convierte fecha al cargar
-    - sample silencioso: fluido sin "modo demo"
-    """
+def load_transactions(tx_fp: str) -> pd.DataFrame:
+    # Cargar solo columnas necesarias para que vuele
     usecols = ["t_dat", "customer_id", "article_id", "price", "sales_channel_id"]
-    dtypes = {
-        "customer_id": "string",
-        "article_id": "int32",
-        "price": "float32",
-        "sales_channel_id": "int8",
-    }
+    tx = pd.read_csv(tx_fp, usecols=usecols)
 
-    tx = pd.read_csv(
-        TX_FP,
-        usecols=usecols,
-        dtype=dtypes,
-        parse_dates=["t_dat"],
-    )
-
+    tx["t_dat"] = pd.to_datetime(tx["t_dat"], errors="coerce")
     tx = tx.dropna(subset=["t_dat"])
 
-    # sample silencioso para performance (sobre todo con el full)
-    if sample_n and len(tx) > sample_n:
-        tx = tx.sample(sample_n, random_state=42)
-
     tx["canal"] = tx["sales_channel_id"].map({1: "Tienda física", 2: "Online"}).fillna("Desconocido")
-    tx["date"] = tx["t_dat"].dt.date
+    tx["fecha"] = tx["t_dat"].dt.date
+
+    # Asegurar numérico
+    tx["price"] = pd.to_numeric(tx["price"], errors="coerce")
+
     return tx
 
-# =========================
-# ✅ Carga real (antes de usar tx)
-# =========================
-articles, customers = load_small_tables()
-tx = load_transactions()
 
-# =========================
-# Sidebar – filtros
-# =========================
-with st.sidebar:
-    st.subheader("Filtros")
+@st.cache_data(show_spinner=False)
+def load_optional_catalogs():
+    """
+    Carga catálogos si existen.
+    Si no existen, regresa None y la app sigue sin romper.
+    """
+    articles = None
+    customers = None
 
-    min_d, max_d = tx["date"].min(), tx["date"].max()
+    if _file_exists(ART_SAMPLE):
+        articles = pd.read_csv(ART_SAMPLE)
 
-    date_range = st.date_input(
-        "Rango de fechas",
-        value=(min_d, max_d),
-        min_value=min_d,
-        max_value=max_d,
+    if _file_exists(CUST_SAMPLE):
+        customers = pd.read_csv(CUST_SAMPLE)
+
+    return articles, customers
+
+
+# -----------------------------
+# Helpers de análisis
+# -----------------------------
+def compute_tickets(tx: pd.DataFrame) -> pd.DataFrame:
+    """
+    Ticket aproximado por cliente y fecha.
+    (En este dataset cada fila es una compra de un artículo).
+    """
+    ticket = (
+        tx.groupby(["customer_id", "fecha", "canal"], as_index=False)
+        .agg(
+            ticket_value=("price", "sum"),
+            items=("article_id", "count"),
+        )
     )
+    return ticket
 
-    canales = st.multiselect(
-        "Canal de venta",
-        options=sorted(tx["canal"].unique()),
-        default=sorted(tx["canal"].unique()),
+
+def safe_top_articles(tx: pd.DataFrame, top_n: int, articles: pd.DataFrame | None) -> pd.DataFrame:
+    top = tx["article_id"].value_counts().head(top_n).reset_index()
+    top.columns = ["article_id", "compras"]
+
+    # Si hay catálogo, intenta enriquecer
+    if articles is not None and "article_id" in articles.columns:
+        # Detectar columna nombre posible
+        name_col = None
+        for c in ["prod_name", "product_name", "detail_desc"]:
+            if c in articles.columns:
+                name_col = c
+                break
+
+        if name_col:
+            top = top.merge(articles[["article_id", name_col]], on="article_id", how="left")
+            top[name_col] = top[name_col].fillna("(sin nombre)")
+            # Reordenar columnas
+            top = top[[ "article_id", name_col, "compras" ]]
+        # si no hay name_col, se queda como IDs (sin romper)
+
+    return top
+
+
+def pct_uplift(a: float, b: float) -> float | None:
+    # uplift de b sobre a: (b-a)/a
+    if a is None or pd.isna(a) or a == 0 or b is None or pd.isna(b):
+        return None
+    return (b - a) / a
+
+
+# -----------------------------
+# UI - Header
+# -----------------------------
+st.title("🛍️ Retail H&M — Dashboard interactivo (Sample)")
+st.caption("Comparación de comportamiento por canal usando un sample del dataset H&M (Kaggle).")
+
+# Validar archivo de transacciones
+if not _file_exists(TX_SAMPLE):
+    st.error(
+        "No se encontró el archivo required: `data/transactions_sample.csv`.\n\n"
+        "Verifica que exista en tu repo y que Render lo haya desplegado."
     )
+    st.stop()
 
-d1, d2 = date_range
+# Cargar datos
+tx = load_transactions(TX_SAMPLE)
+articles, customers = load_optional_catalogs()
 
-txf = tx[
-    (tx["date"] >= d1) &
-    (tx["date"] <= d2) &
-    (tx["canal"].isin(canales))
-].copy()
+# -----------------------------
+# Sidebar - Controles
+# -----------------------------
+st.sidebar.header("⚙️ Controles")
 
-# =========================
-# KPIs
-# =========================
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Transacciones", f"{len(txf):,}")
-k2.metric("Clientes únicos", f"{txf['customer_id'].nunique():,}")
-k3.metric("Artículos únicos", f"{txf['article_id'].nunique():,}")
-k4.metric("Ingresos (suma de precios)", f"{txf['price'].sum():,.2f}")
+min_date = pd.to_datetime(tx["t_dat"].min()).date()
+max_date = pd.to_datetime(tx["t_dat"].max()).date()
 
-st.caption("Alcance optimizado para analítica interactiva (visualización + performance).")
-
-st.divider()
-
-# =========================
-# Gráficos
-# =========================
-left, right = st.columns(2)
-
-with left:
-    st.subheader("Transacciones a lo largo del tiempo")
-
-    per_day = (
-        txf.groupby("date", as_index=False)
-           .size()
-           .rename(columns={"size": "transacciones"})
-    )
-
-    fig_line = px.line(per_day, x="date", y="transacciones", markers=True)
-    fig_line.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10))
-    st.plotly_chart(fig_line, use_container_width=True)
-
-with right:
-    st.subheader("Mix por canal")
-
-    mix = (
-        txf["canal"]
-        .value_counts()
-        .rename_axis("canal")
-        .reset_index(name="transacciones")
-    )
-
-    fig_bar = px.bar(mix, x="canal", y="transacciones", text="transacciones")
-    fig_bar.update_traces(textposition="outside", cliponaxis=False)
-    fig_bar.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10))
-    st.plotly_chart(fig_bar, use_container_width=True)
-
-st.divider()
-
-# =========================
-# Distribución de precios
-# =========================
-st.subheader("Distribución de precios por canal")
-
-c1, c2 = st.columns([1.2, 1])
-
-with c1:
-    fig_hist = px.histogram(
-        txf,
-        x="price",
-        color="canal",
-        nbins=60,
-        barmode="overlay",
-        opacity=0.55,
-    )
-    fig_hist.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10))
-    st.plotly_chart(fig_hist, use_container_width=True)
-
-with c2:
-    fig_box = px.box(txf, x="canal", y="price", points="outliers")
-    fig_box.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10))
-    st.plotly_chart(fig_box, use_container_width=True)
-
-# Insight automático (pro, breve)
-medianas = txf.groupby("canal")["price"].median().sort_values(ascending=False)
-if len(medianas) >= 2:
-    top = medianas.index[0]
-    bottom = medianas.index[-1]
-    uplift = ((medianas[top] - medianas[bottom]) / medianas[bottom] * 100) if medianas[bottom] else np.nan
-    st.info(
-        f"Insight: la **mediana de precio** es mayor en **{top}** vs **{bottom}** "
-        f"(uplift ≈ {uplift:.1f}%). Esto apoya decisiones omnicanal usando métricas proxy."
-    )
-
-st.divider()
-
-# =========================
-# Más vendidos (tabla)
-# =========================
-st.subheader("Top 20 artículos más vendidos")
-
-top_articles = (
-    txf["article_id"]
-    .value_counts()
-    .head(20)
-    .rename_axis("article_id")
-    .reset_index(name="transacciones")
+date_range = st.sidebar.date_input(
+    "Rango de fechas",
+    value=(min_date, max_date),
+    min_value=min_date,
+    max_value=max_date,
 )
 
-if "article_id" in articles.columns:
-    top_articles = top_articles.merge(articles, on="article_id", how="left")
-
-st.dataframe(top_articles, use_container_width=True)
-
-# =========================
-# Sample de 5 filas
-# =========================
-st.divider()
-st.subheader("Vista previa de datos (muestra = 5)")
-
-if len(txf) > 0:
-    sample5 = txf.sample(min(5, len(txf)), random_state=42)
-    st.dataframe(sample5, use_container_width=True)
+if isinstance(date_range, tuple) and len(date_range) == 2:
+    start_date, end_date = date_range
 else:
-    st.warning("No hay datos para mostrar con los filtros actuales.")
+    start_date, end_date = min_date, max_date
 
-# =========================
-# Diccionario de datos (COMPLETO)
-# =========================
-with st.expander("Diccionario de datos"):
+canales_sel = st.sidebar.multiselect(
+    "Canales",
+    options=sorted(tx["canal"].unique().tolist()),
+    default=sorted(tx["canal"].unique().tolist()),
+)
+
+top_n = st.sidebar.slider("Top artículos (más vendidos)", min_value=5, max_value=30, value=10, step=1)
+
+st.sidebar.divider()
+st.sidebar.write("📌 **Nota**: El catálogo (`articles/customers`) es opcional. Si no está, el dashboard funciona con IDs.")
+
+# Filtrar
+mask = (tx["fecha"] >= start_date) & (tx["fecha"] <= end_date) & (tx["canal"].isin(canales_sel))
+tx_f = tx.loc[mask].copy()
+
+if tx_f.empty:
+    st.warning("No hay datos en el rango/selección actual. Ajusta fechas o canales.")
+    st.stop()
+
+# -----------------------------
+# KPIs
+# -----------------------------
+ticket = compute_tickets(tx_f)
+
+med_store = ticket.loc[ticket["canal"] == "Tienda física", "ticket_value"].median()
+med_online = ticket.loc[ticket["canal"] == "Online", "ticket_value"].median()
+upl = pct_uplift(med_store, med_online)
+
+c1, c2, c3, c4 = st.columns(4)
+
+with c1:
+    st.metric("Compras (filas)", f"{len(tx_f):,}".replace(",", " "))
+
+with c2:
+    st.metric("Clientes únicos", f"{tx_f['customer_id'].nunique():,}".replace(",", " "))
+
+with c3:
+    if not pd.isna(med_store):
+        st.metric("Ticket mediano — Tienda", f"{med_store:,.2f}".replace(",", " "))
+    else:
+        st.metric("Ticket mediano — Tienda", "N/A")
+
+with c4:
+    if not pd.isna(med_online):
+        label = "Ticket mediano — Online"
+        value = f"{med_online:,.2f}".replace(",", " ")
+        delta = None
+        if upl is not None:
+            delta = f"{upl*100:.1f}% vs tienda"
+        st.metric(label, value, delta=delta)
+    else:
+        st.metric("Ticket mediano — Online", "N/A")
+
+st.divider()
+
+# -----------------------------
+# Layout: Gráficas principales
+# -----------------------------
+left, right = st.columns([1.15, 0.85], gap="large")
+
+with left:
+    st.subheader("📈 Ventas por día (suma de price)")
+    ventas_dia = (
+        tx_f.groupby(["fecha", "canal"], as_index=False)
+        .agg(ventas=("price", "sum"), compras=("article_id", "count"))
+    )
+
+    fig1 = px.line(
+        ventas_dia,
+        x="fecha",
+        y="ventas",
+        color="canal",
+        markers=True,
+        hover_data={"compras": True},
+    )
+    fig1.update_layout(
+        height=360,
+        margin=dict(l=10, r=10, t=10, b=10),
+        legend_title_text="Canal",
+        xaxis_title="Fecha",
+        yaxis_title="Ventas (suma de price)",
+    )
+    st.plotly_chart(fig1, use_container_width=True)
+
+    st.subheader("📦 Distribución del ticket por canal (boxplot)")
+    fig2 = px.box(
+        ticket,
+        x="canal",
+        y="ticket_value",
+        points="outliers",
+    )
+    fig2.update_layout(
+        height=360,
+        margin=dict(l=10, r=10, t=10, b=10),
+        xaxis_title="Canal",
+        yaxis_title="Ticket (suma price por cliente y día)",
+    )
+    st.plotly_chart(fig2, use_container_width=True)
+
+with right:
+    st.subheader("🔥 Artículos más vendidos")
+    top = safe_top_articles(tx_f, top_n=top_n, articles=articles)
+
+    # Para gráfica, siempre usar x=ID o nombre si existe
+    if top.shape[1] == 3:
+        # article_id, nombre, compras
+        name_col = top.columns[1]
+        top_plot = top.copy()
+        top_plot["Etiqueta"] = top_plot[name_col].astype(str).str.slice(0, 35)
+        fig3 = px.bar(
+            top_plot.sort_values("compras", ascending=True),
+            x="compras",
+            y="Etiqueta",
+            orientation="h",
+        )
+        fig3.update_layout(
+            height=420,
+            margin=dict(l=10, r=10, t=10, b=10),
+            xaxis_title="Compras (conteo)",
+            yaxis_title="Producto",
+        )
+        st.plotly_chart(fig3, use_container_width=True)
+
+        st.caption("Tabla (Top) con ID + nombre + compras")
+        st.dataframe(top, use_container_width=True, height=220)
+
+    else:
+        # Solo IDs
+        fig3 = px.bar(
+            top.sort_values("compras", ascending=True),
+            x="compras",
+            y=top["article_id"].astype(str),
+            orientation="h",
+        )
+        fig3.update_layout(
+            height=420,
+            margin=dict(l=10, r=10, t=10, b=10),
+            xaxis_title="Compras (conteo)",
+            yaxis_title="article_id",
+        )
+        st.plotly_chart(fig3, use_container_width=True)
+
+        st.caption("Tabla (Top) con article_id + compras")
+        st.dataframe(top, use_container_width=True, height=220)
+
+    if articles is None:
+        st.info("No se encontró catálogo de artículos (articles_sample.csv). Se muestran IDs de producto.")
+
+st.divider()
+
+# -----------------------------
+# Sample de 5 filas + diccionario de datos
+# -----------------------------
+st.subheader("🔎 Muestra rápida (5 filas)")
+st.dataframe(tx_f.head(5), use_container_width=True)
+
+with st.expander("📚 ¿Qué significa cada columna? (diccionario rápido)", expanded=True):
     st.markdown(
         """
-### Tablas utilizadas
+**transactions_sample.csv (principal)**
 
-**1) transactions_train.csv / transactions_sample.csv** *(transacciones)*  
-Campos usados en esta app:
+- **t_dat**: fecha/hora de la compra (transacción).
+- **fecha**: solo la fecha (derivada de `t_dat`).
+- **customer_id**: identificador del cliente.
+- **article_id**: identificador del producto/artículo.
+- **price**: precio del artículo (en la escala del dataset).
+- **sales_channel_id**: canal numérico (1=tienda física, 2=online).
+- **canal**: canal en texto (derivado de `sales_channel_id`).
 
-- **t_dat**: fecha de la transacción (YYYY-MM-DD).  
-- **customer_id**: identificador único del cliente (anonimizado).  
-- **article_id**: identificador único del producto.  
-- **price**: precio por línea de artículo (proxy de valor por transacción).  
-- **sales_channel_id**: código del canal  
-  - **1** = tienda física  
-  - **2** = online  
-
-Campos derivados en la app:
-
-- **canal**: etiqueta legible del canal (a partir de `sales_channel_id`).  
-- **date**: fecha simplificada (a partir de `t_dat`) usada para agregaciones.
-
-**2) articles.csv** *(productos)*  
-- Contiene atributos del producto (depende de tu versión del dataset).  
-- Se usa para enriquecer la tabla de “más vendidos” mediante `article_id`.
-
-**3) customers.csv** *(clientes)*  
-- Contiene atributos del cliente (anonimizado) (depende del dataset).  
-- En esta versión se carga para futuras extensiones (RFM/LTV, segmentación, etc.).
-
----
-
-### Cómo interpretar los KPIs
-
-- **Transacciones**: número de registros en el dataset filtrado (**cada fila suele representar una línea de artículo**).  
-- **Clientes únicos**: cantidad de `customer_id` distintos en el periodo seleccionado.  
-- **Artículos únicos**: cantidad de `article_id` distintos vendidos en el periodo.  
-- **Ingresos (suma de precios)**: suma de `price` en el periodo (proxy de ingresos).
-
----
-
-### Nota metodológica importante (ticket / órdenes)
-
-⚠️ Este dataset **no incluye `order_id`**.  
-Por eso el “ticket” no puede calcularse como *orden completa*, y se analiza como **proxy** usando la distribución de `price` por línea de artículo y comparaciones por canal.
-"""
+**Cómo calculamos “ticket” aquí (aprox.)**
+- Agrupamos por **cliente + fecha + canal** y sumamos `price`.  
+  Eso te da un **ticket por cliente por día**.
+        """
     )
+
+st.caption("✅ Listo para Render con solo `transactions_sample.csv`. Si después subes `articles_sample.csv`, se enriquece automáticamente.")
